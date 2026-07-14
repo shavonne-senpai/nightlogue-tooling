@@ -1,6 +1,6 @@
 import os
 import sys
-import json
+import re
 import requests
 from anthropic import Anthropic
 
@@ -9,24 +9,47 @@ MAX_DIFF_CHARS = 100_000  # keep prompt sane/cheap; truncate huge diffs
 REVIEW_SYSTEM_PROMPT = """You are a senior code reviewer for a small indie SaaS team (Nightlogue LLC).
 The stack across repos is: TypeScript/JavaScript, React, Supabase (Postgres + Edge Functions + RLS),
 and Vite-based frontends. The team is a solo/near-solo developer, so be direct, concrete, and skip
-generic praise or filler.
+generic praise or filler in the actual findings.
 
-Review the provided PR diff and return findings in exactly this structure:
+Review the provided PR diff and return your response in EXACTLY this structure, including the
+literal headers (##) and emoji shown below:
 
-## Critical
+## 🔍 Estimated Review Effort
+One line: a 1-5 scale (1 = Trivial, 5 = Deep dive) plus a rough time estimate. E.g. "2 (Light) | ~5 minutes"
+
+## 🚨 Critical
 Security issues, broken auth/RLS policies, secrets or keys committed, data loss risks, or bugs that
-would break production. If none, write "None found."
+would break production. If none, write "None found. ✅"
 
-## Warnings
+## ⚠️ Warnings
 Bugs, edge cases, missing error handling, performance issues, or Supabase/RLS patterns that look off.
+If none, write "None found. ✅"
 
-## Suggestions
-Style, readability, minor refactors, naming. Keep this section brief — don't nitpick excessively.
+## 💡 Suggestions
+Style, readability, minor refactors, naming. Keep this section brief. If none, write "Nothing to add here."
+
+## 🔁 Re-check Before Merging
+A short bullet list of the specific things worth a second look before merge (can reference Critical/Warning
+items, or say "Nothing further — see verdict below" if clean).
+
+## 🤖 Agent Fix Prompt
+Only include this section if there are Critical or Warning findings. Write a single copy-paste-ready
+prompt (in a fenced code block) that the user could hand directly to a coding agent (like Claude Code)
+to fix the flagged issues. Be specific: file names, what's wrong, what the fix should do. If there's
+nothing to fix, omit this whole section entirely (don't include the header).
+
+## ✅ Verdict
+One short line: either "All good — proceed with merging! 🎉" (only if Critical AND Warnings are both
+clean) or "Hold off on merging until the items above are addressed. 🛠️"
+
+## 🐇 Poem
+A short 4-6 line poem about what this PR changes. Keep it light and fun, can reference the actual
+change (error handling, caching, whatever the diff does). This is just for fun — always include it.
 
 Rules:
-- Be specific: reference file names and line context from the diff.
-- Do not invent issues to fill sections. Short sections are fine.
-- No praise paragraphs, no "great job" filler, no restating what the PR does.
+- Be specific in findings: reference file names and line context from the diff.
+- Do not invent issues to fill sections.
+- No praise paragraphs, no filler, no restating what the PR does outside the poem.
 - If the diff is too large/truncated, focus on what's visible and say so once at the top.
 """
 
@@ -41,26 +64,6 @@ def get_diff():
     return diff, truncated
 
 
-def run_review(diff, truncated):
-    client = Anthropic(api_key=os.environ["ANTHROPIC_API_KEY"])
-
-    user_content = diff
-    if truncated:
-        user_content = (
-            "NOTE: This diff was truncated due to size. Review what's shown.\n\n" + diff
-        )
-
-    response = client.messages.create(
-        model="claude-sonnet-4-6",
-        max_tokens=2000,
-        system=REVIEW_SYSTEM_PROMPT,
-        messages=[{"role": "user", "content": user_content}],
-    )
-
-    text = "".join(block.text for block in response.content if block.type == "text")
-    return text
-
-
 def post_comment(body):
     repo = os.environ["REPO"]
     pr_number = os.environ["PR_NUMBER"]
@@ -73,27 +76,108 @@ def post_comment(body):
     }
     resp = requests.post(url, headers=headers, json={"body": body})
     resp.raise_for_status()
+    return resp.json()["id"]
+
+
+def update_comment(comment_id, body):
+    repo = os.environ["REPO"]
+    token = os.environ["GITHUB_TOKEN"]
+
+    url = f"https://api.github.com/repos/{repo}/issues/comments/{comment_id}"
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/vnd.github+json",
+    }
+    resp = requests.patch(url, headers=headers, json={"body": body})
+    resp.raise_for_status()
+
+
+def run_review(diff, truncated):
+    client = Anthropic(api_key=os.environ["ANTHROPIC_API_KEY"])
+
+    user_content = diff
+    if truncated:
+        user_content = (
+            "NOTE: This diff was truncated due to size. Review what's shown.\n\n" + diff
+        )
+
+    response = client.messages.create(
+        model="claude-sonnet-4-6",
+        max_tokens=2500,
+        system=REVIEW_SYSTEM_PROMPT,
+        messages=[{"role": "user", "content": user_content}],
+    )
+
+    return "".join(block.text for block in response.content if block.type == "text")
+
+
+def has_real_findings(review_text, section_header):
+    """Check if a section has actual findings (not 'None found')."""
+    pattern = rf"##\s*{re.escape(section_header)}(.*?)(?=\n##|\Z)"
+    match = re.search(pattern, review_text, re.DOTALL)
+    if not match:
+        return False
+    content = match.group(1).strip().lower()
+    return "none found" not in content and len(content) > 0
 
 
 def main():
     diff, truncated = get_diff()
 
     if not diff.strip():
-        post_comment("**Claude Code Review**\n\nNo diff detected — nothing to review.")
+        post_comment("## 🐰 Claude Code Review\n\nNo diff detected — nothing to review! 🤷‍♀️")
         return
 
-    review_text = run_review(diff, truncated)
+    # Step 1: acknowledgment comment
+    ack_body = "## 🐰 Claude Code Review\n\n📬 PR received — reviewing now, hang tight! ✨"
+    try:
+        comment_id = post_comment(ack_body)
+    except Exception as e:
+        # Can't even post the first comment — nothing to update later, so just
+        # fail loudly in the Actions log. Nothing else to do here.
+        print(f"Failed to post initial comment: {e}")
+        sys.exit(1)
 
-    comment_body = f"## 🤖 Claude Code Review\n\n{review_text}"
-    post_comment(comment_body)
+    # Step 2: run the actual review (guarded — if anything breaks, update the
+    # comment so it never gets stuck on "reviewing now")
+    try:
+        review_text = run_review(diff, truncated)
+    except Exception as e:
+        error_body = (
+            "## 🐰 Claude Code Review\n\n"
+            "😵 Something went wrong while generating this review, so no automated "
+            "feedback here this time.\n\n"
+            f"**Error:** `{type(e).__name__}: {e}`\n\n"
+            "Check the Actions tab for the full log. This won't block your merge — "
+            "just means you're flying without a co-pilot on this one. 🛩️"
+        )
+        update_comment(comment_id, error_body)
+        print(f"Review generation failed: {e}")
+        sys.exit(1)
+
+    # Step 3: replace the acknowledgment with the full review
+    final_body = f"## 🐰 Claude Code Review\n\n{review_text}"
+    try:
+        update_comment(comment_id, final_body)
+    except Exception as e:
+        # Posting the finished review failed (e.g. GitHub API hiccup) — try to
+        # at least leave a clear note rather than leaving "reviewing now" stuck.
+        print(f"Failed to post final review: {e}")
+        try:
+            fallback_body = (
+                "## 🐰 Claude Code Review\n\n"
+                "😵 The review finished but couldn't be posted here due to a GitHub "
+                "API error. Check the Actions log for the full review text.\n\n"
+                f"**Error:** `{type(e).__name__}: {e}`"
+            )
+            update_comment(comment_id, fallback_body)
+        except Exception:
+            pass  # if even this fails, the Actions log is the fallback of last resort
+        print("REVIEW TEXT (not posted to PR):\n" + review_text)
+        sys.exit(1)
 
     # Fail the check if Critical section has real findings
-    critical_section = ""
-    if "## Critical" in review_text:
-        after = review_text.split("## Critical", 1)[1]
-        critical_section = after.split("## Warnings")[0] if "## Warnings" in after else after
-
-    if critical_section and "none found" not in critical_section.lower():
+    if has_real_findings(review_text, "🚨 Critical"):
         print("Critical issues found — failing check.")
         sys.exit(1)
 
@@ -102,4 +186,4 @@ def main():
 
 if __name__ == "__main__":
     main()
-  
+    
